@@ -1,0 +1,546 @@
+Project Structure
+survey_project/
+├── survey/
+│   ├── models.py
+│   ├── views.py
+│   ├── forms.py
+│   ├── urls.py
+│   └── templates/
+│       ├── create_survey.html
+│       ├── survey_detail.html
+│       ├── take_survey.html
+│       └── results.html
+├── settings.py
+└── requirements.txt
+
+
+Model.py
+from django.db import models
+from django.contrib.auth.models import User
+import uuid
+
+class Survey(models.Model):
+    title = models.CharField(max_length=255)
+    description = models.TextField(blank=True)
+    creator = models.ForeignKey(User, on_delete=models.CASCADE)
+    created_at = models.DateTimeField(auto_now_add=True)
+    is_active = models.BooleanField(default=True)
+    unique_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    qr_code = models.ImageField(upload_to='qrcodes/', blank=True, null=True)
+
+    def __str__(self):
+        return self.title
+
+    def get_survey_url(self, request):
+        return request.build_absolute_uri(f'/survey/take/{self.unique_id}/')
+
+
+class Question(models.Model):
+    QUESTION_TYPES = [
+        ('text', 'Text'),
+        ('radio', 'Multiple Choice (Single)'),
+        ('checkbox', 'Multiple Choice (Multiple)'),
+        ('rating', 'Rating (1-5)'),
+    ]
+    survey = models.ForeignKey(Survey, related_name='questions', on_delete=models.CASCADE)
+    text = models.CharField(max_length=500)
+    question_type = models.CharField(max_length=20, choices=QUESTION_TYPES, default='text')
+    order = models.PositiveIntegerField(default=0)
+    required = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['order']
+
+    def __str__(self):
+        return self.text
+
+
+class Choice(models.Model):
+    question = models.ForeignKey(Question, related_name='choices', on_delete=models.CASCADE)
+    text = models.CharField(max_length=255)
+
+    def __str__(self):
+        return self.text
+
+
+class Response(models.Model):
+    survey = models.ForeignKey(Survey, related_name='responses', on_delete=models.CASCADE)
+    submitted_at = models.DateTimeField(auto_now_add=True)
+    respondent_ip = models.GenericIPAddressField(null=True, blank=True)
+
+    def __str__(self):
+        return f"Response to {self.survey.title} at {self.submitted_at}"
+
+
+class Answer(models.Model):
+    response = models.ForeignKey(Response, related_name='answers', on_delete=models.CASCADE)
+    question = models.ForeignKey(Question, on_delete=models.CASCADE)
+    text_answer = models.TextField(blank=True)
+    choice_answers = models.ManyToManyField(Choice, blank=True)
+
+    def __str__(self):
+        return f"Answer to {self.question.text}"
+
+
+forms.py
+
+from django import forms
+from .models import Survey, Question, Choice, Answer
+
+
+class SurveyForm(forms.ModelForm):
+    class Meta:
+        model = Survey
+        fields = ['title', 'description', 'is_active']
+        widgets = {
+            'title': forms.TextInput(attrs={'class': 'form-control', 'placeholder': 'Survey Title'}),
+            'description': forms.Textarea(attrs={'class': 'form-control', 'rows': 3}),
+        }
+
+
+class QuestionForm(forms.ModelForm):
+    class Meta:
+        model = Question
+        fields = ['text', 'question_type', 'required', 'order']
+        widgets = {
+            'text': forms.TextInput(attrs={'class': 'form-control'}),
+            'question_type': forms.Select(attrs={'class': 'form-select'}),
+            'order': forms.NumberInput(attrs={'class': 'form-control'}),
+        }
+
+
+class ChoiceForm(forms.ModelForm):
+    class Meta:
+        model = Choice
+        fields = ['text']
+        widgets = {
+            'text': forms.TextInput(attrs={'class': 'form-control', 'placeholder': 'Choice option'}),
+        }
+
+
+class DynamicSurveyForm(forms.Form):
+    """Dynamically generates form fields based on survey questions."""
+
+    def __init__(self, survey, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.survey = survey
+
+        for question in survey.questions.all():
+            field_name = f'question_{question.id}'
+
+            if question.question_type == 'text':
+                self.fields[field_name] = forms.CharField(
+                    label=question.text,
+                    required=question.required,
+                    widget=forms.Textarea(attrs={'class': 'form-control', 'rows': 3})
+                )
+
+            elif question.question_type == 'radio':
+                choices = [(c.id, c.text) for c in question.choices.all()]
+                self.fields[field_name] = forms.ChoiceField(
+                    label=question.text,
+                    required=question.required,
+                    choices=choices,
+                    widget=forms.RadioSelect(attrs={'class': 'form-check-input'})
+                )
+
+            elif question.question_type == 'checkbox':
+                choices = [(c.id, c.text) for c in question.choices.all()]
+                self.fields[field_name] = forms.MultipleChoiceField(
+                    label=question.text,
+                    required=question.required,
+                    choices=choices,
+                    widget=forms.CheckboxSelectMultiple(attrs={'class': 'form-check-input'})
+                )
+
+            elif question.question_type == 'rating':
+                self.fields[field_name] = forms.ChoiceField(
+                    label=question.text,
+                    required=question.required,
+                    choices=[(str(i), str(i)) for i in range(1, 6)],
+                    widget=forms.RadioSelect(attrs={'class': 'form-check-input'})
+                )
+
+views.py
+
+from django.shortcuts import render, redirect, get_object_or_404
+from django.contrib.auth.decorators import login_required
+from django.contrib import messages
+from django.http import HttpResponse
+from django.db.models import Count
+from .models import Survey, Question, Choice, Response, Answer
+from .forms import SurveyForm, QuestionForm, ChoiceForm, DynamicSurveyForm
+import qrcode
+import qrcode.image.svg
+from io import BytesIO
+from django.core.files import File
+import json
+
+
+# ──────────────────────────────────────────
+# QR Code Generator (saves to model)
+# ──────────────────────────────────────────
+def generate_qr_code(survey, request):
+    url = survey.get_survey_url(request)
+    qr = qrcode.QRCode(version=1, box_size=10, border=4)
+    qr.add_data(url)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white")
+
+    buffer = BytesIO()
+    img.save(buffer, format='PNG')
+    buffer.seek(0)
+
+    filename = f'qr_{survey.unique_id}.png'
+    survey.qr_code.save(filename, File(buffer), save=True)
+
+
+# ──────────────────────────────────────────
+# Inline QR Code (SVG — no file saved)
+# ──────────────────────────────────────────
+def qr_svg_view(request, unique_id):
+    survey = get_object_or_404(Survey, unique_id=unique_id)
+    url = survey.get_survey_url(request)
+
+    factory = qrcode.image.svg.SvgImage
+    qr = qrcode.make(url, image_factory=factory)
+
+    buffer = BytesIO()
+    qr.save(buffer)
+    buffer.seek(0)
+
+    return HttpResponse(buffer.getvalue(), content_type='image/svg+xml')
+
+
+# ──────────────────────────────────────────
+# Survey CRUD
+# ──────────────────────────────────────────
+@login_required
+def dashboard(request):
+    surveys = Survey.objects.filter(creator=request.user).annotate(
+        response_count=Count('responses')
+    )
+    return render(request, 'survey/dashboard.html', {'surveys': surveys})
+
+
+@login_required
+def create_survey(request):
+    if request.method == 'POST':
+        form = SurveyForm(request.POST)
+        if form.is_valid():
+            survey = form.save(commit=False)
+            survey.creator = request.user
+            survey.save()
+            generate_qr_code(survey, request)
+            messages.success(request, 'Survey created! QR Code generated.')
+            return redirect('survey_detail', pk=survey.pk)
+    else:
+        form = SurveyForm()
+    return render(request, 'survey/create_survey.html', {'form': form})
+
+
+@login_required
+def survey_detail(request, pk):
+    survey = get_object_or_404(Survey, pk=pk, creator=request.user)
+    questions = survey.questions.prefetch_related('choices')
+    return render(request, 'survey/survey_detail.html', {
+        'survey': survey,
+        'questions': questions,
+    })
+
+
+@login_required
+def add_question(request, survey_pk):
+    survey = get_object_or_404(Survey, pk=survey_pk, creator=request.user)
+    if request.method == 'POST':
+        form = QuestionForm(request.POST)
+        if form.is_valid():
+            question = form.save(commit=False)
+            question.survey = survey
+            question.save()
+
+            # Save choices if provided
+            choices = request.POST.getlist('choices[]')
+            for choice_text in choices:
+                if choice_text.strip():
+                    Choice.objects.create(question=question, text=choice_text.strip())
+
+            messages.success(request, 'Question added.')
+            return redirect('survey_detail', pk=survey.pk)
+    else:
+        form = QuestionForm()
+    return render(request, 'survey/add_question.html', {'form': form, 'survey': survey})
+
+
+@login_required
+def delete_question(request, pk):
+    question = get_object_or_404(Question, pk=pk, survey__creator=request.user)
+    survey_pk = question.survey.pk
+    question.delete()
+    return redirect('survey_detail', pk=survey_pk)
+
+
+# ──────────────────────────────────────────
+# Taking a Survey (Public)
+# ──────────────────────────────────────────
+def take_survey(request, unique_id):
+    survey = get_object_or_404(Survey, unique_id=unique_id, is_active=True)
+    form = DynamicSurveyForm(survey, request.POST or None)
+
+    if request.method == 'POST' and form.is_valid():
+        ip = request.META.get('REMOTE_ADDR')
+        response = Response.objects.create(survey=survey, respondent_ip=ip)
+
+        for question in survey.questions.all():
+            field_name = f'question_{question.id}'
+            answer = Answer.objects.create(response=response, question=question)
+
+            if question.question_type == 'text':
+                answer.text_answer = form.cleaned_data.get(field_name, '')
+                answer.save()
+            elif question.question_type in ['radio', 'rating']:
+                choice_id = form.cleaned_data.get(field_name)
+                if question.question_type == 'rating':
+                    answer.text_answer = str(choice_id)
+                    answer.save()
+                else:
+                    try:
+                        choice = Choice.objects.get(id=choice_id)
+                        answer.choice_answers.add(choice)
+                    except Choice.DoesNotExist:
+                        pass
+            elif question.question_type == 'checkbox':
+                choice_ids = form.cleaned_data.get(field_name, [])
+                choices = Choice.objects.filter(id__in=choice_ids)
+                answer.choice_answers.set(choices)
+
+        return redirect('survey_thankyou')
+
+    return render(request, 'survey/take_survey.html', {'survey': survey, 'form': form})
+
+
+def survey_thankyou(request):
+    return render(request, 'survey/thankyou.html')
+
+
+# ──────────────────────────────────────────
+# Results
+# ──────────────────────────────────────────
+@login_required
+def survey_results(request, pk):
+    survey = get_object_or_404(Survey, pk=pk, creator=request.user)
+    questions = survey.questions.prefetch_related('choices', 'answer_set__choice_answers')
+    results = []
+
+    for question in questions:
+        data = {'question': question, 'answers': []}
+
+        if question.question_type == 'text':
+            data['answers'] = Answer.objects.filter(
+                question=question
+            ).values_list('text_answer', flat=True)
+
+        elif question.question_type in ['radio', 'checkbox']:
+            choice_data = []
+            for choice in question.choices.all():
+                count = Answer.objects.filter(
+                    question=question,
+                    choice_answers=choice
+                ).count()
+                choice_data.append({'choice': choice.text, 'count': count})
+            data['choice_data'] = choice_data
+            data['chart_data'] = json.dumps({
+                'labels': [c['choice'] for c in choice_data],
+                'counts': [c['count'] for c in choice_data],
+            })
+
+        elif question.question_type == 'rating':
+            rating_data = []
+            for i in range(1, 6):
+                count = Answer.objects.filter(
+                    question=question, text_answer=str(i)
+                ).count()
+                rating_data.append({'rating': i, 'count': count})
+            data['rating_data'] = rating_data
+
+        results.append(data)
+
+    return render(request, 'survey/results.html', {
+        'survey': survey,
+        'results': results,
+        'total_responses': survey.responses.count(),
+    })
+
+urls.py
+from django.urls import path
+from . import views
+
+urlpatterns = [
+    path('', views.dashboard, name='dashboard'),
+    path('create/', views.create_survey, name='create_survey'),
+    path('survey/<int:pk>/', views.survey_detail, name='survey_detail'),
+    path('survey/<int:pk>/add-question/', views.add_question, name='add_question'),
+    path('question/<int:pk>/delete/', views.delete_question, name='delete_question'),
+    path('survey/<int:pk>/results/', views.survey_results, name='survey_results'),
+    path('take/<uuid:unique_id>/', views.take_survey, name='take_survey'),
+    path('qr/<uuid:unique_id>.svg', views.qr_svg_view, name='qr_svg'),
+    path('thankyou/', views.survey_thankyou, name='survey_thankyou'),
+]
+
+survey_detail.html
+
+{% extends 'base.html' %}
+{% block content %}
+<div class="container mt-4">
+    <h2>{{ survey.title }}</h2>
+    <p>{{ survey.description }}</p>
+
+    <!-- QR Code Section -->
+    <div class="card mb-4">
+        <div class="card-body text-center">
+            <h5>Share this Survey via QR Code</h5>
+            <!-- SVG inline QR (no file storage needed) -->
+            <img src="{% url 'qr_svg' survey.unique_id %}" width="200" height="200" alt="QR Code">
+            <p class="mt-2 text-muted">
+                Survey URL: <a href="{% url 'take_survey' survey.unique_id %}">{{ request.build_absolute_uri }}</a>
+            </p>
+            <!-- Download PNG QR if saved -->
+            {% if survey.qr_code %}
+                <a href="{{ survey.qr_code.url }}" class="btn btn-outline-primary btn-sm" download>
+                    Download QR Code (PNG)
+                </a>
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- Questions List -->
+    <h4>Questions ({{ questions.count }})</h4>
+    {% for question in questions %}
+        <div class="card mb-2">
+            <div class="card-body">
+                <strong>{{ forloop.counter }}. {{ question.text }}</strong>
+                <span class="badge bg-secondary ms-2">{{ question.get_question_type_display }}</span>
+                {% if question.choices.exists %}
+                    <ul class="mt-2">
+                        {% for choice in question.choices.all %}
+                            <li>{{ choice.text }}</li>
+                        {% endfor %}
+                    </ul>
+                {% endif %}
+                <a href="{% url 'delete_question' question.pk %}"
+                   class="btn btn-sm btn-danger float-end"
+                   onclick="return confirm('Delete this question?')">Delete</a>
+            </div>
+        </div>
+    {% empty %}
+        <p class="text-muted">No questions yet.</p>
+    {% endfor %}
+
+    <a href="{% url 'add_question' survey.pk %}" class="btn btn-success">+ Add Question</a>
+    <a href="{% url 'survey_results' survey.pk %}" class="btn btn-info">View Results</a>
+</div>
+{% endblock %}
+
+take_survey.html
+{% extends 'base.html' %}
+{% block content %}
+<div class="container mt-4">
+    <h2>{{ survey.title }}</h2>
+    <p>{{ survey.description }}</p>
+
+    <form method="POST">
+        {% csrf_token %}
+        {% for field in form %}
+            <div class="mb-4">
+                <label class="form-label fw-bold">{{ field.label }}</label>
+                {{ field }}
+                {% if field.errors %}
+                    <div class="text-danger">{{ field.errors }}</div>
+                {% endif %}
+            </div>
+        {% endfor %}
+        <button type="submit" class="btn btn-primary">Submit Survey</button>
+    </form>
+</div>
+{% endblock %}
+
+
+results.html
+
+{% extends 'base.html' %}
+{% block content %}
+<div class="container mt-4">
+    <h2>Results: {{ survey.title }}</h2>
+    <p class="text-muted">Total Responses: <strong>{{ total_responses }}</strong></p>
+
+    {% for item in results %}
+        <div class="card mb-4">
+            <div class="card-body">
+                <h5>{{ forloop.counter }}. {{ item.question.text }}</h5>
+
+                {% if item.question.question_type == 'text' %}
+                    {% for answer in item.answers %}
+                        <div class="p-2 mb-1 bg-light rounded">{{ answer }}</div>
+                    {% empty %}
+                        <p class="text-muted">No answers yet.</p>
+                    {% endfor %}
+
+                {% elif item.choice_data %}
+                    <canvas id="chart_{{ item.question.id }}" height="100"></canvas>
+                    <script>
+                        const data_{{ item.question.id }} = {{ item.chart_data|safe }};
+                        new Chart(document.getElementById('chart_{{ item.question.id }}'), {
+                            type: 'bar',
+                            data: {
+                                labels: data_{{ item.question.id }}.labels,
+                                datasets: [{
+                                    label: 'Responses',
+                                    data: data_{{ item.question.id }}.counts,
+                                    backgroundColor: 'rgba(54, 162, 235, 0.6)',
+                                }]
+                            }
+                        });
+                    </script>
+
+                {% elif item.rating_data %}
+                    {% for r in item.rating_data %}
+                        <div class="d-flex align-items-center mb-1">
+                            <span class="me-2">⭐ {{ r.rating }}</span>
+                            <div class="progress flex-grow-1" style="height:20px;">
+                                <div class="progress-bar" style="width: {% if total_responses %}{{ r.count|floatformat:0 }}{% else %}0{% endif %}%">
+                                    {{ r.count }}
+                                </div>
+                            </div>
+                        </div>
+                    {% endfor %}
+                {% endif %}
+            </div>
+        </div>
+    {% endfor %}
+</div>
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+{% endblock %}
+
+setting.py
+
+import os
+
+MEDIA_URL = '/media/'
+MEDIA_ROOT = os.path.join(BASE_DIR, 'media')
+
+INSTALLED_APPS = [
+    ...
+    'survey',
+]
+
+Add to project/urls.py:
+from django.conf import settings
+from django.conf.urls.static import static
+
+urlpatterns = [
+    ...
+] + static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
+
+
+
+
